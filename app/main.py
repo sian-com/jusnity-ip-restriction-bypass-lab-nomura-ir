@@ -4,9 +4,10 @@
                     ゲートウェイが上書きした X-Real-IP を使う。それ以外は TCP の接続元を使う。
 層2 認証・認可   ：管理機能は IP 制限に加えて運営担当トークン（SHA-256 照合）と admin 権限を求める。
                     特権のある経路は /admin ルーターの依存関係で一括して守り、旧CSV経路は廃止。
-                    登録されていないパスは既定で 404（deny by default）。
+                    登録されていないパスは既定で 404（deny by default）。/admin/ 配下の未登録のパスや
+                    想定外のメソッドも、関門を通したうえで 404 にする。
 層3 構成・分離   ：（docker-compose.yml / db/init.sql）直通ポートを閉じ、DB ロールを分ける。
-層4 運用・監視   ：許可・拒否のすべてを admin_access_audit に追記する。書けなければ 500 で止める。
+層4 運用・監視   ：/admin/ 配下への許可・拒否のすべてを admin_access_audit に追記する。書けなければ 500 で止める。
 
 実在のシステムを再現したものではない（README の境界表を参照）。
 """
@@ -218,6 +219,16 @@ def admin_members_export(request: Request):
     # 結果を返す前に許可の記録を書く。書けなければ例外で 500 になり、一覧は返らない
     write_audit(a.get("actor"), a["source_ip"], a["forwarded_for"], a["path"], "allowed", 200)
     return JSONResponse({"count": len(rows), "items": rows}, headers={"Cache-Control": "no-store"})
+
+
+@admin.api_route("/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+                 include_in_schema=False)
+def admin_not_found(request: Request):
+    # /admin/ 配下の未登録のパスや想定外のメソッド（一覧への POST・HEAD など）も、関門（IP・トークン・権限）を通してから
+    # 404 にし、結果を監査に残す。関門で拒否された場合は、関門の側で記録される
+    a = request.state.audit
+    write_audit(a.get("actor"), a["source_ip"], a["forwarded_for"], a["path"], "denied_not_found", 404)
+    return JSONResponse({"detail": "not_found"}, status_code=404, headers={"Cache-Control": "no-store"})
 
 
 app.include_router(admin)

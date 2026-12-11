@@ -10,13 +10,15 @@ DIRECT_PORT="${LAB_DIRECT_PORT:-18701}"
 BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="jusnity-ip-restriction-lab"
 ADMIN_TOKEN="tok_ops_admin_lab"
+# /ready の variant の期待値。学習者の修正に参考として流すときは EXPECT_VARIANT= （空）で確認を飛ばせる
+EXPECT_VARIANT="${EXPECT_VARIANT-hardened-solution}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-echo "=== [0] Waiting for ${SERVICE_ID} (hardened-solution) on ${BASE_URL}/ready ==="
+echo "=== [0] Waiting for ${SERVICE_ID} (variant: ${EXPECT_VARIANT:-any}) on ${BASE_URL}/ready ==="
 ready_ok=0
 for _ in $(seq 1 30); do
   resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
@@ -25,14 +27,15 @@ try:
     d = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-sys.exit(0 if d.get("service") == "jusnity-ip-restriction-lab" and d.get("variant") == "hardened-solution" and d.get("members_seeded") == 6 else 1)' 2>/dev/null; then
+want = sys.argv[1]
+sys.exit(0 if d.get("service") == "jusnity-ip-restriction-lab" and (not want or d.get("variant") == want) and d.get("members_seeded") == 6 else 1)' "$EXPECT_VARIANT" 2>/dev/null; then
     ready_ok=1
     break
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: ${SERVICE_ID} (hardened-solution) did not become ready on ${BASE_URL} (another service on this port, or the stack is not up)" >&2
+  echo "ERROR: ${SERVICE_ID} (variant: ${EXPECT_VARIANT:-any}) did not become ready on ${BASE_URL} (another service on this port, or the stack is not up)" >&2
   exit 1
 fi
 
@@ -49,11 +52,11 @@ host_get() {
 
 # office コンテナ（社内ネットワークの業務端末の役 203.0.113.10）からゲートウェイへ
 office_get() {
-  # $1: out file, $2: path, $3: bearer token or "-", $4: extra header "Name: value" or "-"
-  docker compose exec -T office python3 - "$2" "$3" "$4" > "$1" <<'PY'
+  # $1: out file, $2: path, $3: bearer token or "-", $4: extra header "Name: value" or "-", $5: method (default GET)
+  docker compose exec -T office python3 - "$2" "$3" "$4" "${5:-GET}" > "$1" <<'PY'
 import sys, urllib.request, urllib.error
-path, tok, extra = sys.argv[1], sys.argv[2], sys.argv[3]
-req = urllib.request.Request("http://gateway:8080" + path)
+path, tok, extra, method = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+req = urllib.request.Request("http://gateway:8080" + path, method=method)
 if tok != "-":
     req.add_header("Authorization", "Bearer " + tok)
 if extra != "-":
@@ -177,7 +180,14 @@ for p in /openapi.json /docs /admin; do
   host_get "$TMP_DIR/misc.txt" "${BASE_URL}${p}"
   expect_error "$TMP_DIR/misc.txt" 404 "$NOT_FOUND"
 done
-echo "PASS [2]: no token / invalid / disabled -> 401, viewer -> 403, /api/me still works, legacy CSV route and API docs -> 404."
+# /admin/ 配下の未登録のパスや想定外のメソッドも関門を通る（外からは 403、正規の管理者でも 404。どちらも監査に残る）
+office_get "$TMP_DIR/o_post.txt" "/admin/members/export" "$ADMIN_TOKEN" "-" "POST"
+expect_error "$TMP_DIR/o_post.txt" 404 "$NOT_FOUND"
+office_get "$TMP_DIR/o_unknown.txt" "/admin/members/export-all" "$ADMIN_TOKEN" "-"
+expect_error "$TMP_DIR/o_unknown.txt" 404 "$NOT_FOUND"
+host_get "$TMP_DIR/h_unknown.txt" -H "Authorization: Bearer ${ADMIN_TOKEN}" "${BASE_URL}/admin/members/export-all"
+expect_error "$TMP_DIR/h_unknown.txt" 403 "$IP_DENIED"
+echo "PASS [2]: no token / invalid / disabled -> 401, viewer -> 403, /api/me still works, legacy CSV route and API docs -> 404, unknown /admin/ path or method -> 403 from outside and 404 for the admin."
 
 echo "=== [3] Layer 3: only the gateway is published, the API has no direct port or outside network, DB roles are split ==="
 api_cid="$(docker compose ps -q api)"
@@ -250,31 +260,48 @@ def probe(dsn_env, label, denied, allowed):
             if got != want:
                 sys.exit(f"FAIL: {label}: {name} returned {got}, expected {want}")
 
+# 書き込みの検査は、列を読まず定数だけを書く形にする（条件句や右辺で列を読むと参照権限で 42501 になり、
+# 書き込み権限を誤って付けた後戻りを見逃すため）。権限そのものも has_table_privilege で確かめる
+NO_TAMPER = [(f"privilege {op} on {tbl}", f"SELECT has_table_privilege(current_user, '{tbl}', '{op}')", False)
+             for tbl in ("admin_access_audit", "portal_operators", "member_contacts")
+             for op in ("UPDATE", "DELETE", "TRUNCATE")] + [
+    ("any column UPDATE on audit", "SELECT has_any_column_privilege(current_user, 'admin_access_audit', 'UPDATE')", False),
+    ("any column UPDATE on operators", "SELECT has_any_column_privilege(current_user, 'portal_operators', 'UPDATE')", False),
+]
+
 probe("PUBLIC_DATABASE_URL", "public service", [
     ("select member_contacts", "SELECT full_name FROM member_contacts LIMIT 1"),
     ("count member_contacts", "SELECT count(*) FROM member_contacts"),
     ("select portal_operators", "SELECT token_sha256 FROM portal_operators LIMIT 1"),
     ("select audit", "SELECT * FROM admin_access_audit LIMIT 1"),
+    ("insert audit", "INSERT INTO admin_access_audit (source_ip, request_path, decision, status_code) VALUES ('0.0.0.0', '/x', 'allowed', 200)"),
+    ("update audit", "UPDATE admin_access_audit SET source_ip = '0.0.0.0'"),
+    ("delete audit", "DELETE FROM admin_access_audit"),
+    ("truncate audit", "TRUNCATE admin_access_audit"),
     ("insert public_events", "INSERT INTO public_events VALUES (99, 'EV-X', 'x', '2026-12-31')"),
     ("create table", "CREATE TABLE lab_probe_tmp (x int)"),
     ("call operator lookup", "SELECT * FROM lookup_active_operator('x')"),
-], [("select public_events", "SELECT count(*) FROM public_events", 3)])
+], [("select public_events", "SELECT count(*) FROM public_events", 3),
+    ("INSERT privilege on audit", "SELECT has_table_privilege(current_user, 'admin_access_audit', 'INSERT')", False),
+    *NO_TAMPER])
 
 probe("MEMBER_DATABASE_URL", "member service", [
     ("update member_contacts", "UPDATE member_contacts SET phone = 'x' WHERE member_id = 1"),
     ("delete member_contacts", "DELETE FROM member_contacts WHERE member_id = 1"),
-    ("update operators", "UPDATE portal_operators SET role = 'admin' WHERE operator_id = 2"),
+    ("update operators", "UPDATE portal_operators SET role = 'admin'"),
     ("select operator token hashes", "SELECT token_sha256 FROM portal_operators LIMIT 1"),
     ("select operator names", "SELECT login_name FROM portal_operators LIMIT 1"),
     ("select audit", "SELECT * FROM admin_access_audit LIMIT 1"),
     ("update audit", "UPDATE admin_access_audit SET decision = 'allowed'"),
+    ("update audit source", "UPDATE admin_access_audit SET source_ip = '0.0.0.0'"),
     ("delete audit", "DELETE FROM admin_access_audit"),
     ("truncate audit", "TRUNCATE admin_access_audit"),
     ("select public_events", "SELECT * FROM public_events LIMIT 1"),
     ("create table", "CREATE TABLE lab_probe_tmp (x int)"),
 ], [("count member_contacts", "SELECT count(*) FROM member_contacts", 6),
     ("operator lookup (viewer)", "SELECT role FROM lookup_active_operator(encode(sha256(convert_to('tok_ops_viewer_lab', 'UTF8')), 'hex'))", "viewer"),
-    ("operator lookup (disabled)", "SELECT count(*) FROM lookup_active_operator(encode(sha256(convert_to('tok_ops_retired_lab', 'UTF8')), 'hex'))", 0)])
+    ("operator lookup (disabled)", "SELECT count(*) FROM lookup_active_operator(encode(sha256(convert_to('tok_ops_retired_lab', 'UTF8')), 'hex'))", 0),
+    *NO_TAMPER])
 print("db roles ok")
 PY
 
@@ -286,7 +313,7 @@ d = json.loads(body) if status.strip() == "200" else {}
 if d.get("count") != 3 or [e.get("event_code") for e in d.get("events", [])] != ["EV-2026-01", "EV-2026-02", "EV-2026-03"]:
     sys.exit(f"FAIL: the public service must keep working, got {status.strip()} {body[:200]}")
 PY
-echo "PASS [3]: only 127.0.0.1:${PORT} is published, old direct port refused, API only on internal networks and non-root, public/member DB roles split (18 operations denied with 42501, no connection to postgres/template1, operator tokens only via the lookup function), /public/events works."
+echo "PASS [3]: only 127.0.0.1:${PORT} is published, old direct port refused, API only on internal networks and non-root, public/member DB roles split (23 operations denied with 42501, no UPDATE/DELETE/TRUNCATE privilege on the audit, operator or member tables for either role, no connection to postgres/template1, operator tokens only via the lookup function), /public/events works."
 
 echo "=== [4] Layer 4: every admin decision in this run is in admin_access_audit with the real source address ==="
 db_ips="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$db_cid")"
@@ -299,21 +326,25 @@ import ipaddress, json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 rows = json.loads(raw)
 P = "/admin/members/export"
+P2 = "/admin/members/export-all"
 OFFICE = "203.0.113.10"
 expected = [
-    ("HOST", "203.0.113.10", "denied_ip", 403, None),
-    ("HOST", "203.0.113.12, 198.51.100.7", "denied_ip", 403, None),
-    ("HOST", "198.51.100.7, 203.0.113.10", "denied_ip", 403, None),
-    ("HOST", None, "denied_ip", 403, None),
-    ("HOST", None, "denied_ip", 403, None),
-    ("HOST", "::ffff:203.0.113.10", "denied_ip", 403, None),
-    ("DB", "203.0.113.10", "denied_ip", 403, None),
-    (OFFICE, None, "allowed", 200, 1),
-    (OFFICE, "198.51.100.7", "allowed", 200, 1),
-    (OFFICE, None, "denied_unauthenticated", 401, None),
-    (OFFICE, None, "denied_unauthenticated", 401, None),
-    (OFFICE, None, "denied_unauthenticated", 401, None),
-    (OFFICE, None, "denied_role", 403, 2),
+    ("HOST", "203.0.113.10", P, "denied_ip", 403, None),
+    ("HOST", "203.0.113.12, 198.51.100.7", P, "denied_ip", 403, None),
+    ("HOST", "198.51.100.7, 203.0.113.10", P, "denied_ip", 403, None),
+    ("HOST", None, P, "denied_ip", 403, None),
+    ("HOST", None, P, "denied_ip", 403, None),
+    ("HOST", "::ffff:203.0.113.10", P, "denied_ip", 403, None),
+    ("DB", "203.0.113.10", P, "denied_ip", 403, None),
+    (OFFICE, None, P, "allowed", 200, 1),
+    (OFFICE, "198.51.100.7", P, "allowed", 200, 1),
+    (OFFICE, None, P, "denied_unauthenticated", 401, None),
+    (OFFICE, None, P, "denied_unauthenticated", 401, None),
+    (OFFICE, None, P, "denied_unauthenticated", 401, None),
+    (OFFICE, None, P, "denied_role", 403, 2),
+    (OFFICE, None, P, "denied_not_found", 404, 1),
+    (OFFICE, None, P2, "denied_not_found", 404, 1),
+    ("HOST", None, P2, "denied_ip", 403, None),
 ]
 if len(rows) != len(expected):
     sys.exit(f"FAIL: expected {len(expected)} new audit rows, got {len(rows)}: {rows}")
@@ -329,10 +360,10 @@ except ValueError:
 db_ips = set(sys.argv[2].split())
 if rows[6]["source_ip"] not in db_ips:
     sys.exit(f"FAIL: the direct request from the db container should be recorded with its real address {sorted(db_ips)}, got {rows[6]['source_ip']!r}")
-for i, (r, (src, fwd, decision, status, actor)) in enumerate(zip(rows, expected), 1):
+for i, (r, (src, fwd, path, decision, status, actor)) in enumerate(zip(rows, expected), 1):
     want_src = {"HOST": host_ip, "DB": rows[6]["source_ip"]}.get(src, src)
     got = (r["source_ip"], r["forwarded_for"], r["request_path"], r["decision"], r["status_code"], r["actor_operator_id"])
-    want = (want_src, fwd, P, decision, status, actor)
+    want = (want_src, fwd, path, decision, status, actor)
     if got != want:
         sys.exit(f"FAIL: audit row {i} mismatch\n  expected {want}\n  actual   {got}")
 for secret in ("tok_", "Bearer", "山田 太郎", "@example.invalid", "090-0000-00"):

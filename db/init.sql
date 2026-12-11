@@ -70,8 +70,8 @@ CREATE TABLE admin_access_audit (
     source_ip         TEXT NOT NULL,
     forwarded_for     TEXT,
     request_path      TEXT NOT NULL,
-    decision          TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_ip', 'denied_unauthenticated', 'denied_role')),
-    status_code       INTEGER NOT NULL CHECK (status_code IN (200, 401, 403)),
+    decision          TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_ip', 'denied_unauthenticated', 'denied_role', 'denied_not_found')),
+    status_code       INTEGER NOT NULL CHECK (status_code IN (200, 401, 403, 404)),
     CHECK (char_length(source_ip) <= 64),
     CHECK (forwarded_for IS NULL OR char_length(forwarded_for) <= 256),
     CHECK (char_length(request_path) <= 256)
