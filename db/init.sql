@@ -1,7 +1,14 @@
 -- 教材用の架空データだけを入れる（実在の人物・会社・認証情報は含まない）
--- main ブランチ：会員向けサービスと公開サービスが、同じ SUPERUSER ロール lab_app を共用している
+-- solution ブランチ：会員向けサービスと公開サービスのロールを分け、どちらも SUPERUSER にしない（層3）。
+-- 監査記録はアプリからは INSERT だけを許す（層4）。
 
-CREATE ROLE lab_app LOGIN SUPERUSER PASSWORD 'lab_app_demo_pass';
+CREATE ROLE portal_member LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'portal_member_demo_pass';
+CREATE ROLE portal_public LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'portal_public_demo_pass';
+
+REVOKE ALL ON DATABASE lab_portal FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_portal TO portal_member, portal_public;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO portal_member, portal_public;
 
 -- 会員向けサービス（説明会の出席管理）の登録者情報
 CREATE TABLE member_contacts (
@@ -29,7 +36,7 @@ INSERT INTO member_contacts VALUES
 CREATE TABLE portal_operators (
     operator_id  INTEGER PRIMARY KEY,
     login_name   TEXT NOT NULL UNIQUE,
-    role         TEXT NOT NULL,             -- admin / viewer
+    role         TEXT NOT NULL CHECK (role IN ('admin', 'viewer')),
     token_sha256 TEXT NOT NULL UNIQUE,
     is_active    BOOLEAN NOT NULL
 );
@@ -52,7 +59,7 @@ INSERT INTO public_events VALUES
  (2, 'EV-2026-02', 'サンプル食品株式会社 個人投資家向け会社説明会', '2026-11-19'),
  (3, 'EV-2026-03', 'サンプル化学株式会社 事業説明会', '2026-12-03');
 
--- 管理機能へのアクセスの監査記録（main ではアプリがどこにも書き込まない）
+-- 管理機能へのアクセスの監査記録（追記専用）
 CREATE TABLE admin_access_audit (
     log_id            BIGSERIAL PRIMARY KEY,
     occurred_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -60,6 +67,21 @@ CREATE TABLE admin_access_audit (
     source_ip         TEXT NOT NULL,
     forwarded_for     TEXT,
     request_path      TEXT NOT NULL,
-    decision          TEXT NOT NULL,
-    status_code       INTEGER NOT NULL
+    decision          TEXT NOT NULL CHECK (decision IN ('allowed', 'denied_ip', 'denied_unauthenticated', 'denied_role')),
+    status_code       INTEGER NOT NULL CHECK (status_code IN (200, 401, 403)),
+    CHECK (char_length(source_ip) <= 64),
+    CHECK (forwarded_for IS NULL OR char_length(forwarded_for) <= 256),
+    CHECK (char_length(request_path) <= 256)
 );
+
+-- 会員向けサービス：一覧の出力に要る列、トークン照合に要る列、監査記録の追記だけ
+GRANT SELECT (member_id, member_code, category, full_name, email, phone,
+              company_name, company_address, job_title, department) ON member_contacts TO portal_member;
+GRANT SELECT (operator_id, role, token_sha256, is_active) ON portal_operators TO portal_member;
+GRANT SELECT (login_name) ON portal_operators TO portal_member;
+GRANT INSERT (actor_operator_id, source_ip, forwarded_for, request_path, decision, status_code)
+      ON admin_access_audit TO portal_member;
+GRANT USAGE ON SEQUENCE admin_access_audit_log_id_seq TO portal_member;
+
+-- 公開サービス：説明会の案内を読むだけ
+GRANT SELECT (event_code, title, held_on, event_id) ON public_events TO portal_public;

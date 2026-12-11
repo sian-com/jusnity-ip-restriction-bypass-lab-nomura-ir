@@ -1,4 +1,4 @@
-name: jusnity-lab-d01-main
+name: jusnity-lab-d01-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - db_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
       interval: 2s
@@ -18,16 +20,20 @@ services:
   api:
     build: ./app
     environment:
-      # 会員向けサービスと公開サービスが同じ SUPERUSER ロールを共用している（層3）
-      MEMBER_DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_portal
-      PUBLIC_DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_portal
+      # 会員向けサービスと公開サービスで DB ロールを分ける（層3）
+      MEMBER_DATABASE_URL: postgresql://portal_member:portal_member_demo_pass@db:5432/lab_portal
+      PUBLIC_DATABASE_URL: postgresql://portal_public:portal_public_demo_pass@db:5432/lab_portal
       ADMIN_ALLOWED_CIDRS: 203.0.113.8/29
+      TRUSTED_PROXY_HOSTS: gateway
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ（層3）：ゲートウェイを通らない API 直通ポートがホストに開いたままになっている
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-18701}:8000"
+    # 直通ポートは置かない。ゲートウェイとDBにだけ、外へ出られないネットワークでつなぐ
+    expose:
+      - "8000"
+    networks:
+      - app_net
+      - db_net
 
   gateway:
     image: nginx:1.27-alpine
@@ -38,7 +44,8 @@ services:
     ports:
       - "127.0.0.1:${LAB_PORT:-18700}:8080"
     networks:
-      default:
+      edge:
+      app_net:
       office_net:
         ipv4_address: 203.0.113.2
 
@@ -52,7 +59,11 @@ services:
         ipv4_address: 203.0.113.10
 
 networks:
-  default:
+  edge:
+  app_net:
+    internal: true
+  db_net:
+    internal: true
   # 文書用のアドレス帯（TEST-NET-3）を社内ネットワークに見立てる。外へは出られない
   office_net:
     internal: true
