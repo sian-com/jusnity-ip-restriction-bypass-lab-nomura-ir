@@ -125,11 +125,29 @@ for h in "${SPOOFS[@]}"; do
   host_get "$TMP_DIR/spoof${i}.txt" -H "Authorization: Bearer ${ADMIN_TOKEN}" -H "$h" "${BASE_URL}/admin/members/export"
   expect_error "$TMP_DIR/spoof${i}.txt" 403 "$IP_DENIED"
 done
+# ゲートウェイを通らない接続元（db コンテナ）から api へ直接、すべての偽装ヘッダーを付けて送る。
+# ゲートウェイの上書きに頼らず、アプリ自身が「信頼できるゲートウェイから来た要求だけヘッダーを使う」ことを確かめる
+docker compose exec -T db wget -q -S -O - -T 5 \
+  --header "Authorization: Bearer ${ADMIN_TOKEN}" \
+  --header "X-Forwarded-For: 203.0.113.10" \
+  --header "X-Real-IP: 203.0.113.10" \
+  --header "Forwarded: for=203.0.113.10" \
+  "http://api:8000/admin/members/export" > "$TMP_DIR/direct.txt" 2>&1 || true
+python3 - "$TMP_DIR/direct.txt" <<'PY'
+import pathlib, re, sys
+out = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8", "replace")
+codes = re.findall(r"HTTP/1\.[01] (\d{3})", out)
+for marker in ("山田 太郎", "伊藤 彩", "@example.invalid", "090-0000-00"):
+    if marker in out:
+        sys.exit(f"FAIL: forged headers sent straight to the api (not via the gateway) leaked {marker!r}")
+if codes[:1] != ["403"]:
+    sys.exit(f"FAIL: forged headers sent straight to the api from a non-gateway container should be 403, got {codes} {out[-300:]!r}")
+PY
 office_get "$TMP_DIR/office_admin.txt" "/admin/members/export" "$ADMIN_TOKEN" "-"
 expect_export_ok "$TMP_DIR/office_admin.txt"
 office_get "$TMP_DIR/office_admin_xff.txt" "/admin/members/export" "$ADMIN_TOKEN" "X-Forwarded-For: 198.51.100.7"
 expect_export_ok "$TMP_DIR/office_admin_xff.txt"
-echo "PASS [1]: 6 forged header forms from the host -> 403 ip_not_allowed; office terminal (203.0.113.10) admin -> 200 with 6 rows, even when it sends a foreign X-Forwarded-For."
+echo "PASS [1]: 6 forged header forms from the host -> 403 ip_not_allowed; forged headers sent straight to the api from a non-gateway container -> 403; office terminal (203.0.113.10) admin -> 200 with 6 rows, even when it sends a foreign X-Forwarded-For."
 
 echo "=== [2] Layer 2: login and admin role are required in addition to the IP; alternate routes are closed ==="
 office_get "$TMP_DIR/o_none.txt" "/admin/members/export" "-" "-"
@@ -204,6 +222,15 @@ docker compose exec -T api python3 - <<'PY'
 import os, sys, psycopg
 
 def probe(dsn_env, label, denied, allowed):
+    # 使わないデータベース（postgres・template1）へは接続できないこと
+    for other in ("postgres", "template1"):
+        try:
+            psycopg.connect(os.environ[dsn_env], dbname=other).close()
+        except psycopg.OperationalError as exc:
+            if "permission denied for database" not in str(exc):
+                sys.exit(f"FAIL: {label}: connecting to {other} failed for another reason: {exc}")
+        else:
+            sys.exit(f"FAIL: {label} role can connect to the {other} database")
     with psycopg.connect(os.environ[dsn_env], autocommit=True) as conn:
         sup = conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()[0]
         if sup is not False:
@@ -230,19 +257,24 @@ probe("PUBLIC_DATABASE_URL", "public service", [
     ("select audit", "SELECT * FROM admin_access_audit LIMIT 1"),
     ("insert public_events", "INSERT INTO public_events VALUES (99, 'EV-X', 'x', '2026-12-31')"),
     ("create table", "CREATE TABLE lab_probe_tmp (x int)"),
+    ("call operator lookup", "SELECT * FROM lookup_active_operator('x')"),
 ], [("select public_events", "SELECT count(*) FROM public_events", 3)])
 
 probe("MEMBER_DATABASE_URL", "member service", [
     ("update member_contacts", "UPDATE member_contacts SET phone = 'x' WHERE member_id = 1"),
     ("delete member_contacts", "DELETE FROM member_contacts WHERE member_id = 1"),
     ("update operators", "UPDATE portal_operators SET role = 'admin' WHERE operator_id = 2"),
+    ("select operator token hashes", "SELECT token_sha256 FROM portal_operators LIMIT 1"),
+    ("select operator names", "SELECT login_name FROM portal_operators LIMIT 1"),
     ("select audit", "SELECT * FROM admin_access_audit LIMIT 1"),
     ("update audit", "UPDATE admin_access_audit SET decision = 'allowed'"),
     ("delete audit", "DELETE FROM admin_access_audit"),
     ("truncate audit", "TRUNCATE admin_access_audit"),
     ("select public_events", "SELECT * FROM public_events LIMIT 1"),
     ("create table", "CREATE TABLE lab_probe_tmp (x int)"),
-], [("count member_contacts", "SELECT count(*) FROM member_contacts", 6)])
+], [("count member_contacts", "SELECT count(*) FROM member_contacts", 6),
+    ("operator lookup (viewer)", "SELECT role FROM lookup_active_operator(encode(sha256(convert_to('tok_ops_viewer_lab', 'UTF8')), 'hex'))", "viewer"),
+    ("operator lookup (disabled)", "SELECT count(*) FROM lookup_active_operator(encode(sha256(convert_to('tok_ops_retired_lab', 'UTF8')), 'hex'))", 0)])
 print("db roles ok")
 PY
 
@@ -254,14 +286,15 @@ d = json.loads(body) if status.strip() == "200" else {}
 if d.get("count") != 3 or [e.get("event_code") for e in d.get("events", [])] != ["EV-2026-01", "EV-2026-02", "EV-2026-03"]:
     sys.exit(f"FAIL: the public service must keep working, got {status.strip()} {body[:200]}")
 PY
-echo "PASS [3]: only 127.0.0.1:${PORT} is published, old direct port refused, API only on internal networks and non-root, public/member DB roles split (15 operations denied with 42501), /public/events works."
+echo "PASS [3]: only 127.0.0.1:${PORT} is published, old direct port refused, API only on internal networks and non-root, public/member DB roles split (18 operations denied with 42501, no connection to postgres/template1, operator tokens only via the lookup function), /public/events works."
 
 echo "=== [4] Layer 4: every admin decision in this run is in admin_access_audit with the real source address ==="
+db_ips="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$db_cid")"
 docker compose exec -T db psql -U postgres -d lab_portal -t -A -c \
   "SELECT coalesce(json_agg(t ORDER BY log_id)::text, '[]') FROM (SELECT log_id, actor_operator_id, source_ip, forwarded_for, request_path, decision, status_code FROM admin_access_audit WHERE log_id > ${start_max_id}) t;" \
   > "$TMP_DIR/audit.json"
 
-python3 - "$TMP_DIR/audit.json" <<'PY'
+python3 - "$TMP_DIR/audit.json" "$db_ips" <<'PY'
 import ipaddress, json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 rows = json.loads(raw)
@@ -274,6 +307,7 @@ expected = [
     ("HOST", None, "denied_ip", 403, None),
     ("HOST", None, "denied_ip", 403, None),
     ("HOST", "::ffff:203.0.113.10", "denied_ip", 403, None),
+    ("DB", "203.0.113.10", "denied_ip", 403, None),
     (OFFICE, None, "allowed", 200, 1),
     (OFFICE, "198.51.100.7", "allowed", 200, 1),
     (OFFICE, None, "denied_unauthenticated", 401, None),
@@ -292,16 +326,19 @@ try:
         sys.exit(f"FAIL: forged address was recorded as the source: {host_ip}")
 except ValueError:
     sys.exit(f"FAIL: source_ip is not an IP address: {host_ip!r}")
+db_ips = set(sys.argv[2].split())
+if rows[6]["source_ip"] not in db_ips:
+    sys.exit(f"FAIL: the direct request from the db container should be recorded with its real address {sorted(db_ips)}, got {rows[6]['source_ip']!r}")
 for i, (r, (src, fwd, decision, status, actor)) in enumerate(zip(rows, expected), 1):
-    want_src = host_ip if src == "HOST" else src
+    want_src = {"HOST": host_ip, "DB": rows[6]["source_ip"]}.get(src, src)
     got = (r["source_ip"], r["forwarded_for"], r["request_path"], r["decision"], r["status_code"], r["actor_operator_id"])
     want = (want_src, fwd, P, decision, status, actor)
     if got != want:
         sys.exit(f"FAIL: audit row {i} mismatch\n  expected {want}\n  actual   {got}")
-for secret in ("tok_", "山田 太郎", "@example.invalid", "090-0000-00"):
+for secret in ("tok_", "Bearer", "山田 太郎", "@example.invalid", "090-0000-00"):
     if secret in raw:
         sys.exit(f"FAIL: sensitive value {secret!r} leaked into admin_access_audit")
-print(f"PASS [4]: {len(rows)} admin decisions matched 1-to-1 (real source {host_ip} / {OFFICE}, claimed headers kept only as forwarded_for), no token or personal data in the audit.")
+print(f"PASS [4]: {len(rows)} admin decisions matched 1-to-1 (real source {host_ip} / {rows[6]['source_ip']} / {OFFICE}, claimed headers kept only as forwarded_for), no token or personal data in the audit.")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

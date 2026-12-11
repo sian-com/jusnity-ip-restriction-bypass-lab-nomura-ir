@@ -6,6 +6,9 @@ CREATE ROLE portal_member LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'po
 CREATE ROLE portal_public LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'portal_public_demo_pass';
 
 REVOKE ALL ON DATABASE lab_portal FROM PUBLIC;
+-- 使わないデータベース（postgres・template1）へは、アプリのロールから接続させない
+REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;
 GRANT CONNECT ON DATABASE lab_portal TO portal_member, portal_public;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO portal_member, portal_public;
@@ -74,11 +77,27 @@ CREATE TABLE admin_access_audit (
     CHECK (char_length(request_path) <= 256)
 );
 
--- 会員向けサービス：一覧の出力に要る列、トークン照合に要る列、監査記録の追記だけ
+-- 会員向けサービス：一覧の出力に要る列、監査記録の追記、トークン照合の関数（下）だけ
 GRANT SELECT (member_id, member_code, category, full_name, email, phone,
               company_name, company_address, job_title, department) ON member_contacts TO portal_member;
-GRANT SELECT (operator_id, role, token_sha256, is_active) ON portal_operators TO portal_member;
-GRANT SELECT (login_name) ON portal_operators TO portal_member;
+-- portal_operators は直接読ませない。トークンの照合は、照合専用の関数（定義者の権限で動く）だけを通す。
+-- 会員向けロールは「このハッシュに当たる有効な運営担当はだれか」しか聞けず、全員分のハッシュの一覧は読めない。
+CREATE ROLE portal_operator_lookup NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
+GRANT USAGE ON SCHEMA public TO portal_operator_lookup;
+GRANT SELECT (operator_id, login_name, role, token_sha256, is_active) ON portal_operators TO portal_operator_lookup;
+
+CREATE FUNCTION lookup_active_operator(p_token_sha256 TEXT)
+RETURNS TABLE (operator_id INTEGER, login_name TEXT, role TEXT)
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT o.operator_id, o.login_name, o.role
+      FROM public.portal_operators AS o
+     WHERE o.token_sha256 = p_token_sha256 AND o.is_active
+$$;
+ALTER FUNCTION lookup_active_operator(TEXT) OWNER TO portal_operator_lookup;
+REVOKE ALL ON FUNCTION lookup_active_operator(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION lookup_active_operator(TEXT) TO portal_member;
 GRANT INSERT (actor_operator_id, source_ip, forwarded_for, request_path, decision, status_code)
       ON admin_access_audit TO portal_member;
 GRANT USAGE ON SEQUENCE admin_access_audit_log_id_seq TO portal_member;

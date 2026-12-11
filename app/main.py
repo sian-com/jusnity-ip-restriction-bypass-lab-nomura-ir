@@ -132,8 +132,9 @@ def lookup_operator(request: Request) -> dict | None:
         return None
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     with psycopg.connect(MEMBER_DSN, row_factory=dict_row) as conn:
+        # portal_operators は直接読めない。照合専用の関数（定義者の権限で動く）にハッシュを渡して、当たった1件だけを受け取る
         return conn.execute(
-            "SELECT operator_id, login_name, role FROM portal_operators WHERE token_sha256 = %s AND is_active",
+            "SELECT operator_id, login_name, role FROM lookup_active_operator(%s)",
             (digest,),
         ).fetchone()
 
